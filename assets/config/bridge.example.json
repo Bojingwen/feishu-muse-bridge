@@ -1,1 +1,1 @@
-{"bot_name":"REPLACE_WITH_BOT_DISPLAY_NAME","lark_app_id":"cli_xxxxxxxxxxxxxxxx","lark_app_secret":"REPLACE_WITH_LARK_APP_SECRET"}
+{"bot_name":"REPLACE_WITH_BOT_DISPLAY_NAME","lark_app_id":"cli_xxxxxxxxxxxxxxxx","lark_app_secret":"REPLACE_WITH_LARK_APP_SECRET","nickname_calls":[{"chat_id":"oc_xxxxxxxxxxxxxxxx","chat_name":"测试","nickname":"小红","persona":""},{"chat_id":"oc_yyyyyyyyyyyyyyyy","chat_name":"测试2","nickname":"小黑","persona":"专业产品经理"}]}
