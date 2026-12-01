@@ -13,18 +13,24 @@ bridge out of three parts:
 ```
 Feishu group/DM --(@bot in group; DM direct)--> feishubridge daemon
   (Go, Feishu long-connection WebSocket — NO public IP / callback URL needed)
-  --> bridge-data/inbox/<message_id>.json   (+ a "Muse 正在思考…" placeholder
-                                             is posted in the chat)
+  --> bridge-data/inbox/<message_id>.json   (+ a THINKING 🤔 reaction is
+                                             added to the user's message)
   --> a Muse hook polls the inbox every 10s and wakes a Muse worker
   --> Muse reads the message + chat history, writes the reply (and any
       attachments) to bridge-data/outbox/<message_id>.json
-  --> the daemon updates the placeholder with the full reply and sends
-      attachments (image / video / file) as follow-up replies
+  --> the daemon removes the 🤔 reaction and sends the reply as a fresh
+      message, with attachments as follow-up replies
 ```
 
 Expected behaviour: replies take tens of seconds (poll + thinking time),
-arrive as one whole message (the placeholder is edited into the answer),
-not token-by-token streaming.
+arrive as one whole fresh message, not token-by-token streaming. While
+Muse is working, the user's message carries a 🤔 (THINKING) reaction —
+the reaction appearing means the bridge received the message; it is
+removed just before the reply is sent. No placeholder message is posted,
+so there is no "recalled a message" trace. (Changed 2026-11-30; the
+earlier placeholder-then-edit flow is no longer used, because Feishu
+pushes no notification for edited messages and deleting the placeholder
+left a recall trace.)
 
 ## Privacy
 
@@ -37,8 +43,10 @@ copy secrets into the skill, memory files, or chat.
 
 - `bridge/` — Go source of the daemon (`main.go`, `go.mod`)
 - `bin/feishubridge` — compiled daemon
-- `config/bridge.json` — `{lark_app_id, lark_app_secret, bot_name}` (from
-  `assets/config/bridge.example.json`; placeholders must be replaced)
+- `config/bridge.json` — `{lark_app_id, lark_app_secret, bot_name,
+  nickname_calls?}` (from `assets/config/bridge.example.json`;
+  placeholders must be replaced). `nickname_calls` is a list of
+  `{chat_id, chat_name, nickname, persona}` — see "Nickname calls" below.
 - `bridge-data/{inbox,outbox,claimed,done,sent,history}/` — local queues;
   `history/<chat_id>.jsonl` gives Muse per-chat context
 - `bridge-start.sh` / `bridge-run.sh` / `bridge-stop.sh` — keep-alive keeper
@@ -126,8 +134,9 @@ copy secrets into the skill, memory files, or chat.
    without systemd — do not run both at once (two WebSocket clients for
    one app split the events between them).
 7. **End-to-end test**: user @s the bot in the group (group chats only
-   trigger on @; DMs always trigger). Expect: placeholder "Muse 正在思考…"
-   appears, then turns into Muse's reply within ~a minute. Also test one
+   trigger on @; DMs always trigger). Expect: a 🤔 reaction appears on
+   the user's message within seconds, then disappears and Muse's reply
+   arrives as a fresh message within ~a minute. Also test one
    attachment round (ask Muse in Feishu to send an image / a 2s video /
    a spreadsheet).
 8. **(Optional, recommended on ephemeral hosts) Register the keep-alive
@@ -199,6 +208,35 @@ copy secrets into the skill, memory files, or chat.
 - **Group @ rule**: in groups only messages @-ing the bot are answered.
   Some clients send "@botname" as plain text with no mentions array — the
   daemon treats the literal `@<bot_name>` in the text as a mention too.
+- **Nickname calls** (standard config, live since 2026-11-30): a
+  designated group can wake the bot by nickname instead of @. Each entry
+  in `config/bridge.json`'s `nickname_calls` names one group (`chat_id`),
+  one nickname, and optionally one persona. Rules the user confirmed:
+  (1) the message must start with the nickname to trigger — no @ needed,
+  and a message not starting with the nickname is ignored; (2) there is
+  no persistent session — every message must start with the nickname
+  again; (3) when a persona is set, EVERY reply from that identity
+  starts with `【<persona>】` as its first characters; (4) if the user
+  does not narrow the persona's scope, it accepts ALL work in that
+  field. A nickname call with an empty persona is an ordinary Muse
+  reply. The daemon strips the nickname (and following punctuation)
+  before enqueueing, and the same rule applies on the live path and the
+  catch-up sweep. Nicknames are recorded from the user's own words in
+  chat ("你在某某群里的昵称是某某") — Muse writes them into
+  `bridge.json`; the user never edits config. Verified reference
+  deployment (2026-11-30; group names and nicknames below are example
+  labels from the test — real `chat_id` values live only in the
+  operator's own `bridge.json`, never in this package): group "测试",
+  nickname 小红, no persona — three messages ("小红，你好" /
+  "小红，你刚才做的任务是什么？" / "小红，你在干嘛呢") all triggered
+  without @, nickname stripped, 🤔 added, fresh reply delivered; a
+  message without the nickname in the same group was ignored and @
+  still works. Group "测试2", nickname 小黑, persona 专业产品经理 —
+  messages starting "小黑，…" (e.g. "小黑，微信这个产品做的怎么样？"
+  and "小黑，分析一下飞书这个工具") were answered with
+  【专业产品经理】 as the first characters of every reply; each message
+  had to start with the nickname again, and with the scope un-narrowed
+  the identity accepted all product work.
 - **Attachments out**: outbox JSON may carry
   `attachments: [{path, kind}]` (kind image|video|file; path must be under
   `~/workspace`). Images go through `im/v1/images`, files through
@@ -241,11 +279,22 @@ copy secrets into the skill, memory files, or chat.
 - *Daemon running under systemd but WebSocket connect fails with
   `tls: first record does not look like a TLS handshake`* → the service
   is missing the proxy environment; see step 6.
-- *A "Muse 正在思考…" placeholder never turns into the answer after a
-  daemon restart* → fixed in the current source: the placeholder map is
-  persisted to `bridge-data/pending.json` and reloaded on start. (Older
-  builds kept it in memory only; on restart the reply still arrived, but
-  as a separate message, leaving the placeholder stuck.)
+- *No 🤔 reaction appears on my message* → most likely the bridge never
+  received it — check the daemon log and the keep-alive state. Rarely
+  the message arrived but the reaction call failed, in which case the
+  reply still comes. *A 🤔 reaction stays after the reply arrived* →
+  reaction ids are persisted in `bridge-data/reactions.json` and removed
+  in deliver(); a stuck one means deliver() never ran for that message —
+  check the inbox/outbox queues. (The old "Muse 正在思考…" placeholder
+  flow was removed 2026-11-30; `bridge-data/pending.json` entries from
+  that era refer to already-delivered replies and must not be deleted,
+  or live replies get recalled.)
+- *Same question answered twice after a reconnect* → Feishu can
+  redeliver a real-time event minutes late after a WS drop; if the
+  catch-up sweep already recovered that message, the late event must
+  be dropped. Fixed 2026-12-01: the live path (`onMessage`) now
+  checks the seen registry just like the sweep does, and drops
+  already-seen events (log line `dedupe: dropped already-seen event`).
 - *Nothing arrives at all* → long-connection mode not selected, event not
   subscribed, or version not published. Check the daemon log: a healthy WS
   with zero `receive message` lines means Feishu is not pushing events.

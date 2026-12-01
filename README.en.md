@@ -11,16 +11,17 @@ Bring **Muse himself (Meta's personal AI assistant)** into Feishu (Lark): @ the 
 ```
 Feishu group / DM --(@bot in group; DM direct)--> feishubridge daemon
   (Go, Feishu long-connection WebSocket — NO public IP / callback URL needed)
-  --> bridge-data/inbox/<message_id>.json   (+ a "Muse is thinking…"
-                                             placeholder posted in the chat)
+  --> bridge-data/inbox/<message_id>.json   (+ a 🤔 THINKING reaction
+                                             added to the user's message)
   --> a Muse hook polls the inbox every 10s and wakes Muse himself
   --> Muse reads the message + history, writes the reply (and any
       attachments) to bridge-data/outbox/
-  --> the daemon replaces the placeholder with the full reply and
-      sends the attachments (image / video / file)
+  --> the daemon removes the 🤔 reaction and sends the reply as a fresh
+      message (which pushes a notification), and sends the attachments
+      (image / video / file)
 ```
 
-Replies take tens of seconds (poll + thinking time) and arrive as one whole message (the placeholder is edited into the answer), not token-by-token streaming.
+Replies take tens of seconds (poll + thinking time) and arrive as one whole message, not token-by-token streaming. After you send a message a 🤔 appears under it, meaning the bridge received it and is working; the reaction is removed just before the reply is sent. There is no extra placeholder message in the chat and no recall trace. (Before 2026-11-30 the bridge posted a "thinking…" placeholder and edited it into the answer — but edited messages push no notification, and deleting the placeholder left a recall trace — so it was changed to a reaction.)
 
 ## Features
 
@@ -30,7 +31,8 @@ Replies take tens of seconds (poll + thinking time) and arrive as one whole mess
 - **Attachments out**: images, video, and files; video is remuxed to faststart with a first-frame cover (without it, some Feishu clients show the video as unplayable)
 - **Attachments in**: files, images, voice messages and videos sent by the user are downloaded locally and handed to Muse to read (100 MB cap per file; a failed download is flagged in the message, never silently dropped)
 - **Anti-loop**: the bot never triggers on its own messages
-- **Persisted placeholders**: after a daemon restart, a "thinking…" placeholder is still correctly replaced by the reply
+- **Persisted 🤔 reactions**: reaction ids are stored in `bridge-data/reactions.json`, so a daemon restart can still remove them
+- **Nickname calls (optional)**: in a designated group, start a message with a nickname instead of @; a nickname can carry an identity, and replies from that identity start with its name (rules and live test in `SKILL.md`)
 - **Self-healing watchdog**: the wake-up hook checks the bridge's whole supervision chain on every 10s poll — a systemd unit wiped by a machine replacement is reinstalled, a stopped service is started, a dead-inside connection is restarted, and the user gets a one-line report after a repair
 - **Keep-alive scheduled check (optional)**: on platforms where the agent runtime goes down together with a machine replacement, an additional lightweight scheduled check every ~30 minutes — deliberately offset from any existing periodic heartbeat — gives the platform a recurring due job that pulls the runtime back sooner. In the reference deployment this cut the longest blind window in 24 hours from ~164 minutes to ~28 minutes, with all 48 scheduled runs executing on time (mechanism and data in `SKILL.md`)
 
