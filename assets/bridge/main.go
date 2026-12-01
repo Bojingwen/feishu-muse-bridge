@@ -10,8 +10,19 @@
 //      bridge-data/files/<message_id>/ and listed in the inbox JSON)
 //     --> a Muse hook notices the file and wakes a Muse worker
 //     --> Muse writes bridge-data/outbox/<message_id>.json
-//     --> this daemon updates its "thinking" placeholder in Feishu
-//         with Muse's reply (or sends a fresh reply as fallback)
+//     --> this daemon removes the "thinking" emoji reaction from the
+//         user's message and sends Muse's reply as a fresh message
+//         (a new message pushes a notification; editing a message
+//         in place does not, and deleting a message leaves a
+//         "recalled a message" trace in the chat)
+//
+// Thinking indicator: Feishu bots have NO native "typing…" indicator
+// (no such API), so the daemon adds a THINKING emoji reaction to the
+// user's message on receipt and removes it when the reply is sent.
+// A reaction leaves no message in the chat and no recall trace.
+// It works the same in p2p chats and in groups: the bot must be in
+// the chat, and in groups only @-mentions are answered, so only
+// those messages get a reaction.
 //
 // The daemon uses the Feishu long-connection mode (larkws), so it needs
 // no public IP / callback URL. Anti-loop: events whose sender_type is
@@ -46,6 +57,20 @@ type Config struct {
 	LarkAppID     string `json:"lark_app_id"`
 	LarkAppSecret string `json:"lark_app_secret"`
 	BotName       string `json:"bot_name,omitempty"` // fallback if the app-info API is not permitted
+	// NicknameCalls: nickname wake-words, per designated group only.
+	// A message in the listed chat that STARTS with the nickname is
+	// answered without @, with the nickname stripped. Persona "" means
+	// ordinary Muse, no preset identity (function 1); a non-empty
+	// persona names a preset identity the worker should role-play
+	// (function 2). Other groups and p2p chats are unaffected.
+	NicknameCalls []NicknameCall `json:"nickname_calls,omitempty"`
+}
+
+type NicknameCall struct {
+	ChatID   string `json:"chat_id"`
+	ChatName string `json:"chat_name,omitempty"`
+	Nickname string `json:"nickname"`
+	Persona  string `json:"persona,omitempty"`
 }
 
 type InboxMsg struct {
@@ -56,6 +81,10 @@ type InboxMsg struct {
 	SenderName string `json:"sender_name,omitempty"`
 	Text       string `json:"text"`
 	ReceivedAt string `json:"received_at"`
+	// Persona names a preset identity to role-play (function 2).
+	// Empty means ordinary Muse with no preset identity (function 1
+	// nickname call, @-mention, or p2p chat).
+	Persona string `json:"persona,omitempty"`
 	// Recovered marks messages the catch-up sweep fetched from chat
 	// history after an outage (Feishu never redelivers events missed
 	// while the long connection is down, so the bridge polls for them).
@@ -92,12 +121,38 @@ var (
 	sentIDs   sync.Map // message_id -> time.Time, anti-loop registry
 	pendingMu sync.Mutex
 	pending   = map[string]string{} // original message_id -> placeholder message_id
+	// nicknameCalls is the configured nickname wake-word list, loaded
+	// from bridge.json in main(). Only the listed chats are affected.
+	nicknameCalls []NicknameCall
 )
 
-// pendingPath is where the placeholder map is persisted. The map must
-// survive daemon restarts: without it, a restart leaves the chat's
-// "thinking…" placeholder stuck forever and replies arrive as separate
-// messages (seen live 2026-11-19 after a mid-conversation restart).
+// stripNicknameCall checks whether text in chatID starts with a
+// configured nickname for that chat. If so it returns the text with
+// the nickname (and any following separator/space) stripped, plus the
+// configured persona ("" = no identity). A bare nickname with nothing
+// after it keeps the original text, so the worker can answer with a
+// greeting instead of seeing an empty message.
+func stripNicknameCall(chatID, text string) (string, string, bool) {
+	for _, c := range nicknameCalls {
+		if c.ChatID != chatID || c.Nickname == "" {
+			continue
+		}
+		if !strings.HasPrefix(text, c.Nickname) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimLeft(text[len(c.Nickname):], " \t，、：:,.!?！？"))
+		if rest == "" {
+			return text, c.Persona, true
+		}
+		return rest, c.Persona, true
+	}
+	return "", "", false
+}
+
+// pendingPath is where the legacy placeholder map is persisted.
+// LEGACY (pre-2026-11-30): kept only so old entries load without error;
+// new messages no longer create placeholders, so nothing is added
+// to or removed from this map anymore.
 func pendingPath() string { return filepath.Join(rootDir, "pending.json") }
 
 func loadPending() {
@@ -123,6 +178,90 @@ func savePending() {
 	tmp := pendingPath() + ".tmp"
 	if err := os.WriteFile(tmp, data, 0644); err == nil {
 		os.Rename(tmp, pendingPath())
+	}
+}
+
+// --- thinking reactions: THINKING emoji on the user's message ---
+// Replaces the old "Muse 正在思考…" placeholder message (2026-11-30):
+// a placeholder had to be edited (no push notification) or deleted
+// (leaves a "recalled a message" trace). A reaction is attached to
+// the user's own message, leaves no message of its own, and removing
+// it leaves no trace. Map is original message_id -> reaction_id,
+// persisted so a restart mid-thinking can still remove it on deliver.
+var (
+	reactionsMu sync.Mutex
+	reactions   = map[string]string{}
+)
+
+func reactionsPath() string { return filepath.Join(rootDir, "reactions.json") }
+
+func loadReactions() {
+	data, err := os.ReadFile(reactionsPath())
+	if err != nil {
+		return
+	}
+	m := map[string]string{}
+	if err := json.Unmarshal(data, &m); err == nil {
+		reactionsMu.Lock()
+		reactions = m
+		reactionsMu.Unlock()
+		logf("loaded %d thinking reaction(s) from disk", len(m))
+	}
+}
+
+// saveReactions persists the reaction map. Callers must hold reactionsMu.
+func saveReactions() {
+	data, err := json.Marshal(reactions)
+	if err != nil {
+		return
+	}
+	tmp := reactionsPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err == nil {
+		os.Rename(tmp, reactionsPath())
+	}
+}
+
+// addThinkingReaction puts a THINKING emoji on the user's message and
+// records its reaction_id for later removal. Failure is logged, never
+// fatal: the reply still goes out as a fresh message.
+func addThinkingReaction(ctx context.Context, msgID string) {
+	resp, err := larkCli.Im.MessageReaction.Create(ctx, larkim.NewCreateMessageReactionReqBuilder().
+		MessageId(msgID).
+		Body(larkim.NewCreateMessageReactionReqBodyBuilder().
+			ReactionType(larkim.NewEmojiBuilder().EmojiType("THINKING").Build()).
+			Build()).
+		Build())
+	if err == nil && resp.Success() && resp.Data != nil && resp.Data.ReactionId != nil {
+		reactionsMu.Lock()
+		reactions[msgID] = *resp.Data.ReactionId
+		saveReactions()
+		reactionsMu.Unlock()
+		logf("thinking reaction added to %s", msgID)
+	} else {
+		logf("add thinking reaction to %s fail: err=%v resp=%v", msgID, err, resp)
+	}
+}
+
+// removeThinkingReaction removes the THINKING emoji added for msgID, if any.
+func removeThinkingReaction(ctx context.Context, msgID string) {
+	reactionsMu.Lock()
+	reactionID, ok := reactions[msgID]
+	if ok {
+		delete(reactions, msgID)
+		saveReactions()
+	}
+	reactionsMu.Unlock()
+	if !ok {
+		return
+	}
+	delResp, delErr := larkCli.Im.MessageReaction.Delete(ctx, larkim.NewDeleteMessageReactionReqBuilder().
+		MessageId(msgID).
+		ReactionId(reactionID).
+		Build())
+	if delErr != nil || !delResp.Success() {
+		logf("remove thinking reaction %s fail (continuing with reply): err=%v resp=%v", reactionID, delErr, delResp)
+	} else {
+		logf("thinking reaction removed from %s", msgID)
 	}
 }
 
@@ -420,6 +559,14 @@ func onMessage(ctx context.Context, msg *larkim.P2MessageReceiveV1) error {
 		logf("anti-loop: dropped own message echo %s", msgID)
 		return nil
 	}
+	// Dedupe layer 3: Feishu can redeliver a real-time event minutes
+	// late (after a WS drop/reconnect). If the catch-up sweep already
+	// recovered this message, it is in the seen registry — drop the
+	// duplicate instead of answering the same question twice.
+	if isSeen(msgID) {
+		logf("dedupe: dropped already-seen event %s", msgID)
+		return nil
+	}
 	if msg.Event.Sender == nil || msg.Event.Sender.SenderId == nil {
 		logf("dropped event without sender id")
 		return nil
@@ -427,8 +574,20 @@ func onMessage(ctx context.Context, msg *larkim.P2MessageReceiveV1) error {
 
 	text, atBot := extractText(msg)
 	chatType := larkcore.StringValue(msg.Event.Message.ChatType)
+	chatID := larkcore.StringValue(msg.Event.Message.ChatId)
+	persona := ""
 	if chatType == "group" && !atBot {
-		return nil // group chats: only when @'d
+		// Nickname call (function 1/2): in a designated group, a
+		// message STARTING with the configured nickname answers
+		// without @. Anything else in a group still needs @.
+		if rest, p, ok := stripNicknameCall(chatID, text); ok {
+			atBot = true
+			text = rest
+			persona = p
+			logf("nickname call in chat %s: persona=%q text=%q", chatID, persona, text)
+		} else {
+			return nil // group chats: only when @'d or nickname-called
+		}
 	}
 	// File / image / audio / video messages carry no text; download
 	// what the user sent so Muse can actually read it.
@@ -440,7 +599,7 @@ func onMessage(ctx context.Context, msg *larkim.P2MessageReceiveV1) error {
 		return nil // nothing to answer (sticker etc.)
 	}
 
-	chatID := larkcore.StringValue(msg.Event.Message.ChatId)
+	chatID = larkcore.StringValue(msg.Event.Message.ChatId)
 	senderID := larkcore.StringValue(msg.Event.Sender.SenderId.OpenId)
 	if senderID == "" {
 		senderID = larkcore.StringValue(msg.Event.Sender.SenderId.UserId)
@@ -450,6 +609,7 @@ func onMessage(ctx context.Context, msg *larkim.P2MessageReceiveV1) error {
 	enqueue(ctx, InboxMsg{
 		ID: msgID, ChatID: chatID, ChatType: chatType, SenderID: senderID,
 		Text: text, ReceivedAt: time.Now().Format(time.RFC3339),
+		Persona: persona,
 		Attachments: atts,
 	})
 	return nil
@@ -555,8 +715,9 @@ func fetchAttachment(ctx context.Context, msgID, msgType, content string) *InAtt
 }
 
 // enqueue hands one user message to Muse: inbox file, history entry,
-// seen registry, and the "thinking…" placeholder the reply later
-// replaces. Used by the live event path and by the catch-up sweep.
+// seen registry, and a THINKING emoji reaction on the user's message
+// (the "typing…" stand-in; see the header comment). Used by the live
+// event path and by the catch-up sweep.
 func enqueue(ctx context.Context, in InboxMsg) {
 	msgID := in.ID
 	markSeen(msgID)
@@ -582,24 +743,11 @@ func enqueue(ctx context.Context, in InboxMsg) {
 		logf("inbox <- %s chat=%s text=%q", msgID, in.ChatID, in.Text)
 	}
 
-	// Placeholder reply so the group sees Muse is on it; the outbox
-	// watcher later updates this very message with the real answer.
-	resp, err := larkCli.Im.Message.Reply(ctx, larkim.NewReplyMessageReqBuilder().
-		MessageId(msgID).
-		Body(larkim.NewReplyMessageReqBodyBuilder().
-			MsgType(larkim.MsgTypePost).
-			Content(markdownPost("Muse 正在思考…")).
-			Build()).
-		Build())
-	if err == nil && resp.Success() && resp.Data != nil && resp.Data.MessageId != nil {
-		markSent(*resp.Data.MessageId)
-		pendingMu.Lock()
-		pending[msgID] = *resp.Data.MessageId
-		savePending()
-		pendingMu.Unlock()
-	} else {
-		logf("placeholder reply fail: err=%v resp=%v", err, resp)
-	}
+	// Thinking indicator: a THINKING emoji reaction on the user's own
+	// message, so the chat sees Muse is on it without a placeholder
+	// message that later needs editing (no push) or deleting (recall
+	// trace). The outbox watcher removes it when the reply is sent.
+	addThinkingReaction(ctx, msgID)
 }
 
 // --- catch-up sweep -------------------------------------------------
@@ -742,14 +890,22 @@ func sweepMissed(ctx context.Context, lookback time.Duration) {
 					continue
 				}
 				text, atBot := extractListText(item)
+				persona := ""
 				if chatType == "group" && !atBot {
-					// Deliberately skipped — but only burn the id into
-					// the seen registry when the chat type is certain;
-					// a guessed "group" must not eat a p2p message.
-					if typeCertain {
-						markSeen(msgID)
+					// Nickname call, same rule as the live path.
+					if rest, p, ok := stripNicknameCall(chatID, text); ok {
+						atBot = true
+						text = rest
+						persona = p
+					} else {
+						// Deliberately skipped — but only burn the id into
+						// the seen registry when the chat type is certain;
+						// a guessed "group" must not eat a p2p message.
+						if typeCertain {
+							markSeen(msgID)
+						}
+						continue
 					}
-					continue
 				}
 				var itemAtts []InAttachment
 				if item.Body != nil {
@@ -769,6 +925,7 @@ func sweepMissed(ctx context.Context, lookback time.Duration) {
 					ID: msgID, ChatID: chatID, ChatType: chatType,
 					SenderID: larkcore.StringValue(item.Sender.Id),
 					Text: text, ReceivedAt: created.Format(time.RFC3339),
+					Persona: persona,
 					Recovered: true, Attachments: itemAtts,
 				})
 			}
@@ -850,36 +1007,21 @@ func watchOutbox(ctx context.Context) {
 }
 
 func deliver(ctx context.Context, out OutboxMsg) {
-	pendingMu.Lock()
-	placeholder, hasPlaceholder := pending[out.ReplyTo]
-	if hasPlaceholder {
-		delete(pending, out.ReplyTo)
-		savePending()
-	}
-	pendingMu.Unlock()
+	// Remove the THINKING reaction first: the reply goes out as a
+	// fresh message (which pushes a notification), and the reaction
+	// removal leaves no trace in the chat.
+	// NOTE: the legacy `pending` placeholder map is deliberately NOT
+	// touched here — its remaining entries are from replies already
+	// delivered by editing in place, and deleting those messages
+	// would recall live replies.
+	removeThinkingReaction(ctx, out.ReplyTo)
 
 	text := out.Text
 	if text == "" && len(out.Attachments) > 0 {
 		text = "附件如下："
 	}
 
-	if hasPlaceholder {
-		resp, err := larkCli.Im.Message.Update(ctx, larkim.NewUpdateMessageReqBuilder().
-			MessageId(placeholder).
-			Body(larkim.NewUpdateMessageReqBodyBuilder().
-				MsgType(larkim.MsgTypePost).
-				Content(markdownPost(text)).
-				Build()).
-			Build())
-		if err == nil && resp.Success() {
-			appendHistory(out.ChatID, "assistant", text)
-			logf("outbox -> updated placeholder for %s", out.ReplyTo)
-			deliverAttachments(ctx, out)
-			return
-		}
-		logf("update placeholder fail, falling back to reply: err=%v resp=%v", err, resp)
-	}
-	// Fallback: reply to the original message.
+	// Reply to the original message.
 	resp, err := larkCli.Im.Message.Reply(ctx, larkim.NewReplyMessageReqBuilder().
 		MessageId(out.ReplyTo).
 		Body(larkim.NewReplyMessageReqBodyBuilder().
@@ -1129,7 +1271,14 @@ func main() {
 	}
 
 	loadPending()
+	loadReactions()
 	loadSeen()
+	nicknameCalls = cfg.NicknameCalls
+	if len(nicknameCalls) > 0 {
+		for _, c := range nicknameCalls {
+			logf("nickname call: chat %s (%s) nickname=%q persona=%q", c.ChatID, c.ChatName, c.Nickname, c.Persona)
+		}
+	}
 	loadChats()
 
 	ctx := context.Background()
