@@ -142,11 +142,13 @@ copy secrets into the skill, memory files, or chat.
 8. **(Optional, recommended on ephemeral hosts) Register the keep-alive
    scheduled check**: with the cron tools, add an interval job every
    30 minutes whose whole task is to run
-   `systemctl is-active feishu-bridge`, report one line to the user only
-   when the service is not active, and otherwise finish silently. Anchor
-   its first run so its slots fall between any existing periodic
-   heartbeat slots — see "Keep-alive scheduled check" under "Built-in
-   behaviours" for why, and for the measured effect.
+   `systemctl is-active feishu-bridge`. The check stays SILENT in both
+   cases — a routine self-heal is never reported; only if the service
+   has been down for over 30 minutes (the watchdog failed to heal it)
+   does the check report one line to the user. Anchor its first run so
+   its slots fall between any existing periodic heartbeat slots — see
+   "Keep-alive scheduled check" under "Built-in behaviours" for why,
+   and for the measured effect.
 
 ## Built-in behaviours worth knowing
 
@@ -160,7 +162,9 @@ copy secrets into the skill, memory files, or chat.
   inside — no established WebSocket connection for its pid, or the
   log heartbeat (WS ping/pong lines) stale over 300s → restart. A
   performed repair wakes the worker once (`feishu_bridge_repaired`)
-  so the user hears one line about it; a healthy bridge stays silent.
+  so it can verify the fix — but routine repairs stay SILENT and the
+  user hears nothing; only a repair that failed or did not stick is
+  reported. A healthy bridge stays silent.
   This layer exists because the Feishu protocol itself cannot be made
   loss-proof: Feishu long connections are push-only and never
   redeliver events missed while the client is offline, so supervision
@@ -201,7 +205,9 @@ copy secrets into the skill, memory files, or chat.
   15 minutes. This is a mitigation, not a guarantee — a replacement
   that lands just after a check can still leave a wait of up to
   ~30 minutes — and the catch-up sweep, not this check, is what
-  prevents message loss.
+  prevents message loss. The check itself is silent by design: it
+  reports nothing for a routine self-heal, and only reports one line
+  if the service has been down for over 30 minutes.
 - **Anti-loop**: events with `sender_type=app` are dropped; every message
   the daemon sends is registered for 10 minutes and dropped if it echoes
   back. The bot never reacts to itself.
